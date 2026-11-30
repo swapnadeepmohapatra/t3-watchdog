@@ -1,0 +1,12 @@
+[Unit]
+Description=Run T3 Code watchdog every 30s
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=graphical-session.target

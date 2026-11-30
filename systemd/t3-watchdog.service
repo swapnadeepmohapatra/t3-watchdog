@@ -1,0 +1,7 @@
+[Unit]
+Description=T3 Code health check / crash relauncher
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/t3-watchdog check
