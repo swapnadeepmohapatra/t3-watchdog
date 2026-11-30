@@ -194,6 +194,7 @@ Facts for a coding agent working on or with this repo:
 
 ```yaml
 what: watchdog that relaunches the T3 Code desktop app (Linux AppImage) after crashes
+license: MIT
 entrypoint: bin/t3-watchdog            # bash; subcommands: check | status | pause | resume | help
 installed_to:
   script: ~/.local/bin/t3-watchdog
@@ -232,3 +233,11 @@ do_not:
 ```
 
 This stops the timer and removes the script, the units and the state. T3 Code itself is not touched.
+
+---
+
+## 📄 License
+
+[MIT](LICENSE). Use it, fork it, ship it.
+
+Not affiliated with T3 Code or its authors.
