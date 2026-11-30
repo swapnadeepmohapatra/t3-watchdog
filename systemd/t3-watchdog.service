@@ -1,7 +1,12 @@
 [Unit]
 Description=T3 Code health check / crash relauncher
+Documentation=https://github.com/swapnadeepmohapatra/t3-watchdog
 After=graphical-session.target
 
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/t3-watchdog check
+# A oneshot has no start timeout by default; never let a hung check wedge the timer.
+TimeoutStartSec=120
+# No sandboxing (NoNewPrivileges= etc.) on purpose: it would be inherited by the
+# T3 Code process this service relaunches and break Electron's sandbox.

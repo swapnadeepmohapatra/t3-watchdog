@@ -1,177 +1,256 @@
 #!/usr/bin/env bash
-# t3-watchdog — health-check T3 Code and relaunch it after a crash.
+# t3-watchdog — health-check the T3 Code desktop app and relaunch it after a crash.
+# https://github.com/swapnadeepmohapatra/t3-watchdog
 #
-# Run every 30s by ~/.config/systemd/user/t3-watchdog.timer.
+# Run every 30s by the systemd user timer t3-watchdog.timer. Each run is one
+# short check; nothing stays resident between runs.
 #
-# States it handles:
-#   healthy  main process + AppImage mount + backend (bin.mjs) all present
-#   broken   main window alive but the AppImage FUSE mount or backend is gone
-#            (seen 2026-11-28: mount died, backend SIGBUS, window lingered)
-#            -> kill the leftovers and relaunch
-#   down     nothing running. Relaunch ONLY if there is crash evidence
-#            (a t3code coredump or an oom-kill shortly after it was last
-#            healthy). A clean quit leaves no coredump, so it is left alone.
+#   healthy   main process + AppImage mount + backend (bin.mjs) all present
+#   degraded  backend missing < BACKEND_GRACE s (T3 restarts its own backend)
+#   broken    main alive but mount gone, or backend missing >= BACKEND_GRACE s
+#             -> stop the leftovers, relaunch
+#   crashed   nothing running AND the instance last seen healthy left a core
+#             dump or was oom-killed -> relaunch
+#   stopped   nothing running, no crash evidence -> a normal quit, do nothing
 #
-# Usage: t3-watchdog [check|status|pause|resume]
-#   pause   stop auto-relaunching (until `resume`)
-#   T3_WATCHDOG_DRY_RUN=1 t3-watchdog check   -> log decisions, change nothing
+# Usage: t3-watchdog [check|status|pause|resume|help]
 
 set -uo pipefail
 
+# ---- config (env-overridable; integers are validated) ----------------------
+int_env() { # name default -> echoes a safe non-negative integer
+  local v=${!1:-$2}
+  [[ $v =~ ^(0|[1-9][0-9]{0,8})$ ]] && echo "$v" || echo "$2"
+}
 APPIMAGE="${T3_APPIMAGE:-$HOME/.local/share/t3code/T3-Code.AppImage}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/t3-watchdog"
+DRY="${T3_WATCHDOG_DRY_RUN:-0}"
+NOTIFY="${T3_WATCHDOG_NOTIFY:-1}"
+EVIDENCE_WINDOW=$(int_env T3_WATCHDOG_EVIDENCE_WINDOW 180) # s after last healthy check to look for crash evidence
+BACKEND_GRACE=$(int_env T3_WATCHDOG_BACKEND_GRACE 90)      # s a missing backend is tolerated
+MAX_RELAUNCHES=$(int_env T3_WATCHDOG_MAX_RELAUNCHES 3)     # crash-loop guard: at most N relaunches ...
+RELAUNCH_WINDOW=$(int_env T3_WATCHDOG_RELAUNCH_WINDOW 900) # ... per this many seconds
+LAUNCH_WAIT=$(int_env T3_WATCHDOG_LAUNCH_WAIT 20)          # s to wait for a relaunched T3 to appear
+# Where AppImage mounts live: /tmp/.mount_T3-XXXXXX by default ($TMPDIR is honoured).
+MOUNT_RE="${T3_WATCHDOG_MOUNT_RE:-/[^ ]*/\.mount_T3-[^ /]+}"
+# How the backend shows up in its command line (overridable for tests).
+BACKEND_RE="${T3_WATCHDOG_BACKEND_RE:-app\.asar/apps/server/dist/bin\.mjs}"
+PROC="${T3_WATCHDOG_PROC:-/proc}" # read-only; overridden by tests/unit.sh
+
 STATE="$STATE_DIR/state"
 PAUSE_FLAG="$STATE_DIR/paused"
-DRY="${T3_WATCHDOG_DRY_RUN:-0}"
-
-EVIDENCE_WINDOW=180      # look for crash evidence up to N s after last healthy
-BACKEND_GRACE=90         # T3 restarts its own backend; give it this long
-MAX_RELAUNCHES=3         # crash-loop guard: at most N relaunches ...
-RELAUNCH_WINDOW=900      # ... per this many seconds
-
-mkdir -p "$STATE_DIR"
 now=$(date +%s)
 
 log() { echo "t3-watchdog: $*"; }
-notify() { command -v notify-send >/dev/null && notify-send -a "T3 watchdog" -i t3code "T3 watchdog" "$*" 2>/dev/null || true; }
-
-# ---- state -----------------------------------------------------------------
-last_status=none last_healthy=0 backend_missing_since=0 relaunches=""
-# shellcheck disable=SC1090
-[[ -f "$STATE" ]] && source "$STATE"
-save_state() {
-  [[ "$DRY" == 1 ]] && return
-  cat >"$STATE" <<EOF
-last_status=$1
-last_healthy=$last_healthy
-backend_missing_since=$backend_missing_since
-relaunches="$relaunches"
-EOF
+notify() {
+  [[ $NOTIFY == 1 && $DRY != 1 ]] || return 0
+  command -v notify-send >/dev/null && notify-send -a "T3 watchdog" -i t3code "T3 watchdog" "$*" 2>/dev/null
+  return 0
+}
+re_escape() { # literal string -> ERE that matches exactly it (pure bash; no sed dialects)
+  local s=$1 out="" c i
+  for (( i = 0; i < ${#s}; i++ )); do
+    c=${s:i:1}
+    case $c in [][.*^\$+?\(\){}\|\\]) out+="\\$c" ;; *) out+=$c ;; esac
+  done
+  printf '%s' "$out"
 }
 
-# ---- probes ----------------------------------------------------------------
-main_pid() { pgrep -o -f -x '/tmp/\.mount_T3-[^ /]+/t3code'; }
-backend_pid() { pgrep -o -f 'app\.asar/apps/server/dist/bin\.mjs'; }
-mount_ok() { timeout 5 test -x "$1/t3code" 2>/dev/null; }
+# ---- state (parsed, never sourced) -----------------------------------------
+last_status=none last_healthy=0 backend_missing_since=0 relaunches="" last_unit=""
+load_state() {
+  [[ -f $STATE ]] || return 0
+  local k v t
+  while IFS='=' read -r k v; do
+    case $k in
+      last_status) [[ $v =~ ^[a-z-]{1,32}$ ]] && last_status=$v ;;
+      last_healthy) [[ $v =~ ^(0|[1-9][0-9]{0,11})$ ]] && last_healthy=$v ;;
+      backend_missing_since) [[ $v =~ ^(0|[1-9][0-9]{0,11})$ ]] && backend_missing_since=$v ;;
+      last_unit) [[ $v =~ ^[A-Za-z0-9@._-]{1,200}\.scope$ ]] && last_unit=$v ;;
+      relaunches)
+        relaunches=""
+        for t in $v; do [[ $t =~ ^[1-9][0-9]{0,11}$ ]] && relaunches+="$t "; done ;;
+    esac
+  done <"$STATE"
+}
+save_state() { # status
+  [[ $DRY == 1 ]] && return 0
+  local tmp="$STATE.tmp.$$"
+  printf 'last_status=%s\nlast_healthy=%s\nbackend_missing_since=%s\nlast_unit=%s\nrelaunches=%s\n' \
+    "$1" "$last_healthy" "$backend_missing_since" "$last_unit" "${relaunches% }" >"$tmp" && mv -f "$tmp" "$STATE"
+}
 
-crash_evidence() { # $1 = since epoch
-  local since=$1 until=$((since + EVIDENCE_WINDOW))
-  if coredumpctl list t3code --since="@$since" --until="@$until" -q --no-legend --no-pager 2>/dev/null | grep -q .; then
-    echo "coredump"; return 0
+# ---- probes (own processes only: -u $UID) ----------------------------------
+main_pid() { # oldest T3 main process; Electron children (--type=) and the backend (--require) excluded
+  local pid cmd
+  while read -r pid cmd; do
+    [[ $cmd == *" --type="* || $cmd == *" --require "* ]] && continue
+    echo "$pid"; return 0
+  done < <(pgrep -u "$UID" -a -f "^${MOUNT_RE}/t3code( |\$)" | sort -n)
+  return 1
+}
+argv0() { tr '\0' '\n' <"$PROC/$1/cmdline" 2>/dev/null | head -n1; }
+unit_of() { sed -n 's|^0::.*/||p' "$PROC/$1/cgroup" 2>/dev/null; }
+backend_pid() { # backend served from the same mount as the main process
+  pgrep -u "$UID" -o -f "^$(re_escape "$1")/t3code .*${BACKEND_RE}"
+}
+mount_ok() { timeout -k 2 5 test -x "$1/t3code" 2>/dev/null; }
+
+crash_evidence() { # since-epoch -> prints "coredump"/"oom-kill" for the last-seen instance
+  local since=$1 match=(COREDUMP_COMM=t3code) unit_re='app-com\.t3tools\.T3Code-[0-9]+\.scope'
+  if [[ -n $last_unit ]]; then match=("COREDUMP_USER_UNIT=$last_unit"); unit_re=$(re_escape "$last_unit"); fi
+  if coredumpctl list "${match[@]}" --since="@$since" -q --no-legend --no-pager 2>/dev/null | grep -q .; then
+    echo coredump; return 0
   fi
-  if journalctl --user --since="@$since" --until="@$until" -q --no-pager 2>/dev/null |
-     grep -qE 'app-com\.t3tools\.T3Code-[0-9]+\.scope: .*oom-kill'; then
-    echo "oom-kill"; return 0
+  if journalctl --user --since="@$since" -q --no-pager 2>/dev/null | grep -qE "${unit_re}: .*oom-kill"; then
+    echo oom-kill; return 0
   fi
   return 1
 }
 
 # ---- actions ---------------------------------------------------------------
-kill_leftovers() { # $1 = mount dir, $2 = main pid
-  local mdir=$1 m=${2:-} pids unit
-  # The main process moves itself into app-com.t3tools.T3Code-<pid>.scope, along with
-  # the backend, cloudflared and resource monitor. Stop that whole scope first.
-  if [[ -n "$m" ]]; then
-    unit=$(sed -n 's|^0::.*/||p' /proc/"$m"/cgroup 2>/dev/null)
-    if [[ "$unit" =~ ^app-(com\.t3tools\.T3Code-[0-9]+|t3code-watchdog-[0-9]+)\.scope$ ]]; then
-      log "stopping $unit"
-      [[ "$DRY" == 1 ]] || timeout 15 systemctl --user stop "$unit" 2>/dev/null
+leftovers() { # mount-dir -> own PIDs running out of that mount, plus its AppImage runtime
+  # pgrep only pre-filters; every PID is then re-checked with a LITERAL prefix test, so a bad
+  # pattern can never widen what gets killed.
+  local mdir=$1 p a
+  for p in $( { pgrep -u "$UID" -f "^$(re_escape "$mdir")/"
+                pgrep -u "$UID" -f -x "$(re_escape "$APPIMAGE")"; } 2>/dev/null | sort -un); do
+    a=$(argv0 "$p")
+    if [[ -n $a && $a == "$mdir/"* ]] ||
+       [[ $a == "$APPIMAGE" && $(tr '\0' ' ' <"$PROC/$p/cmdline" 2>/dev/null) == "$APPIMAGE " ]]; then
+      echo "$p"
     fi
-  fi
-  pids=$(pgrep -f -- "$mdir" | tr '\n' ' ')
-  pids="$pids $(pgrep -f -x -- "$APPIMAGE" | tr '\n' ' ')"
-  [[ -z "${pids// }" ]] && return
-  log "killing leftover T3 processes: $pids"
-  [[ "$DRY" == 1 ]] && return
-  # shellcheck disable=SC2086
-  kill -TERM $pids 2>/dev/null
-  for _ in {1..10}; do sleep 0.5; pgrep -f -- "$mdir" >/dev/null || break; done
-  pids=$(pgrep -f -- "$mdir" | tr '\n' ' ')
-  # shellcheck disable=SC2086
-  [[ -n "${pids// }" ]] && kill -KILL $pids 2>/dev/null
+  done
 }
 
-relaunch() { # $1 = reason
-  local reason=$1 recent=() t
-  for t in $relaunches; do (( now - t < RELAUNCH_WINDOW )) && recent+=("$t"); done
-  if (( ${#recent[@]} >= MAX_RELAUNCHES )); then
-    log "NOT relaunching ($reason): already relaunched ${#recent[@]}x in the last $((RELAUNCH_WINDOW/60)) min"
-    notify "T3 keeps crashing (${#recent[@]} relaunches in $((RELAUNCH_WINDOW/60)) min). Not restarting it again — open it manually."
-    relaunches="${recent[*]}"; save_state gave-up; exit 0
+kill_leftovers() { # mount-dir main-pid
+  local mdir=$1 m=$2 unit pids
+  # Refuse anything that is not unmistakably a T3 AppImage mount directory.
+  if [[ $mdir != /?*/?* || ! $mdir =~ ^${MOUNT_RE}$ ]]; then
+    log "refusing to clean up: '$mdir' does not look like a T3 AppImage mount"; return 1
   fi
-  if [[ ! -x "$APPIMAGE" ]]; then log "AppImage missing: $APPIMAGE"; exit 1; fi
-  if [[ -z "${WAYLAND_DISPLAY:-}" || ! -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/${WAYLAND_DISPLAY}" ]]; then
-    log "no Wayland session; skipping relaunch"; exit 0
+  # T3 moves its main process (with backend, cloudflared, resource monitor) into
+  # app-com.t3tools.T3Code-<pid>.scope; stopping that scope takes them all down.
+  unit=$(unit_of "$m")
+  if [[ $unit =~ ^app-(com\.t3tools\.T3Code|t3code-watchdog)-[0-9]+\.scope$ ]]; then
+    log "stopping $unit"
+    [[ $DRY == 1 ]] || timeout -k 5 15 systemctl --user stop "$unit" 2>/dev/null
+  fi
+  # Then anything still running out of the dead mount (renderer, GPU, zygotes) and the
+  # AppImage runtime that owned it (exact cmdline: never the `t3` CLI's mount helper).
+  pids=$(leftovers "$mdir" | tr '\n' ' ')
+  [[ -z ${pids// } ]] && return 0
+  log "killing leftover T3 processes: ${pids% }"
+  [[ $DRY == 1 ]] && return 0
+  # shellcheck disable=SC2086
+  kill -TERM $pids 2>/dev/null
+  for _ in {1..10}; do sleep 0.5; [[ -z $(leftovers "$mdir") ]] && return 0; done
+  pids=$(leftovers "$mdir" | tr '\n' ' ')
+  # shellcheck disable=SC2086
+  [[ -n ${pids// } ]] && kill -KILL $pids 2>/dev/null
+  for _ in {1..4}; do sleep 0.5; [[ -z $(leftovers "$mdir") ]] && return 0; done
+}
+
+relaunch() { # reason
+  local reason=$1 recent="" n=0 t m session
+  for t in $relaunches; do (( now - t < RELAUNCH_WINDOW )) && { recent+="$t "; n=$((n + 1)); }; done
+  relaunches=$recent
+  if (( n >= MAX_RELAUNCHES )); then
+    log "NOT relaunching ($reason): already relaunched ${n}x in the last $((RELAUNCH_WINDOW / 60)) min"
+    notify "T3 Code keeps crashing ($n restarts in $((RELAUNCH_WINDOW / 60)) min). Not restarting it again; open it manually."
+    save_state gave-up; return 0
+  fi
+  if [[ ! -x $APPIMAGE ]]; then
+    log "cannot relaunch: AppImage not found or not executable: $APPIMAGE"
+    notify "T3 Code crashed, but $APPIMAGE is missing so it can't be restarted."
+    save_state relaunch-failed; return 0
+  fi
+  session=$(systemctl --user is-active graphical-session.target 2>/dev/null)
+  if [[ $session == deactivating ]] ||
+     { [[ -z ${WAYLAND_DISPLAY:-} || ! -S ${XDG_RUNTIME_DIR:-/run/user/$UID}/${WAYLAND_DISPLAY:-} ]] && [[ -z ${DISPLAY:-} ]]; }; then
+    log "not relaunching ($reason): no graphical session (logging out?)"
+    save_state stopped; return 0
   fi
   log "relaunching T3 Code ($reason)"
-  if [[ "$DRY" == 1 ]]; then return; fi
-  recent+=("$now"); relaunches="${recent[*]}"
-  # Own scope under app-graphical.slice so it outlives this oneshot service.
+  [[ $DRY == 1 ]] && return 0
+  relaunches+="$now "
+  # Own scope under app-graphical.slice, so T3 outlives this short-lived service.
   setsid -f systemd-run --user --scope --collect --quiet \
     --slice=app-graphical.slice --unit="app-t3code-watchdog-$now" \
-    -- "$APPIMAGE" >/dev/null 2>&1 </dev/null
-  # Wait for it to come up (also keeps this service alive until the scope exists).
-  for _ in {1..40}; do sleep 0.5; main_pid >/dev/null && break; done
-  if main_pid >/dev/null; then
-    log "T3 Code is back up (pid $(main_pid))"
+    -- "$APPIMAGE" >/dev/null 2>&1 </dev/null 9>&- # 9>&-: T3 must not inherit our lock
+  for (( t = 0; t < LAUNCH_WAIT * 2; t++ )); do sleep 0.5; m=$(main_pid) && break; done
+  if [[ -n ${m:-} ]]; then
+    log "T3 Code is back up (pid $m)"
     notify "T3 Code crashed ($reason) and was restarted."
-    last_healthy=$now; backend_missing_since=0; save_state relaunched
+    last_healthy=$now backend_missing_since=0 last_unit=$(unit_of "$m")
+    save_state relaunched
   else
-    log "relaunch did not produce a T3 main process within 20s"
-    notify "T3 Code crashed and the automatic restart failed."
+    log "relaunch failed: no T3 main process after ${LAUNCH_WAIT}s"
+    notify "T3 Code crashed and the automatic restart failed. Open it manually."
     save_state relaunch-failed
   fi
 }
 
-# ---- commands --------------------------------------------------------------
-cmd=${1:-check}
-case "$cmd" in
-  pause)  touch "$PAUSE_FLAG"; log "paused (auto-relaunch off)"; exit 0 ;;
-  resume) rm -f "$PAUSE_FLAG"; log "resumed"; exit 0 ;;
-  status)
-    m=$(main_pid); b=$(backend_pid)
-    echo "main:    ${m:-not running}"
-    echo "backend: ${b:-not running}"
-    [[ -n "$m" ]] && { md=$(dirname "$(readlink -f /proc/$m/exe 2>/dev/null || tr '\0' '\n' </proc/$m/cmdline | head -1)"); echo "mount:   $md ($(mount_ok "$md" && echo ok || echo GONE))"; }
-    echo "paused:  $([[ -f $PAUSE_FLAG ]] && echo yes || echo no)"
-    [[ -f "$STATE" ]] && { echo "--- state"; cat "$STATE"; }
-    exit 0 ;;
-  check) ;;
-  *) echo "usage: t3-watchdog [check|status|pause|resume]" >&2; exit 2 ;;
-esac
-
-[[ -f "$PAUSE_FLAG" ]] && exit 0
-
-m=$(main_pid)
-if [[ -n "$m" ]]; then
-  mdir=$(dirname "$(tr '\0' '\n' </proc/"$m"/cmdline | head -1)")
-  if ! mount_ok "$mdir"; then
-    log "BROKEN: main pid $m alive but AppImage mount $mdir is gone"
-    kill_leftovers "$mdir" "$m"; relaunch "AppImage mount lost"; exit 0
-  fi
-  if [[ -z "$(backend_pid)" ]]; then
-    (( backend_missing_since == 0 )) && backend_missing_since=$now
-    if (( now - backend_missing_since >= BACKEND_GRACE )); then
-      log "BROKEN: backend missing for $((now - backend_missing_since))s"
-      kill_leftovers "$mdir" "$m"; relaunch "backend did not come back"; exit 0
+check() {
+  local m mdir age ev
+  if m=$(main_pid); then
+    mdir=$(dirname "$(argv0 "$m")")
+    if ! mount_ok "$mdir"; then
+      log "BROKEN: main pid $m is alive but its AppImage mount $mdir is gone"
+      kill_leftovers "$mdir" "$m" && relaunch "AppImage mount lost"; return
     fi
-    log "backend missing for $((now - backend_missing_since))s (grace ${BACKEND_GRACE}s)"
-    save_state degraded; exit 0
+    if ! backend_pid "$mdir" >/dev/null; then
+      (( backend_missing_since == 0 )) && backend_missing_since=$now
+      if (( now - backend_missing_since >= BACKEND_GRACE )); then
+        log "BROKEN: backend missing for $((now - backend_missing_since))s"
+        kill_leftovers "$mdir" "$m" && relaunch "backend did not come back"; return
+      fi
+      log "backend missing for $((now - backend_missing_since))s (grace ${BACKEND_GRACE}s)"
+      save_state degraded; return
+    fi
+    [[ $last_status != healthy ]] && log "healthy (main pid $m)"
+    backend_missing_since=0 last_healthy=$now last_unit=$(unit_of "$m")
+    save_state healthy; return
   fi
-  [[ "$last_status" != healthy ]] && log "healthy (main $m)"
-  backend_missing_since=0; last_healthy=$now; save_state healthy; exit 0
-fi
 
-# Nothing running.
-case "$last_status" in
-  healthy|degraded|relaunched)
-    since=$(( last_healthy - 5 ))
-    if ev=$(crash_evidence "$since"); then
-      relaunch "$ev"
-    elif (( now - last_healthy > EVIDENCE_WINDOW )); then
-      log "T3 Code exited with no crash evidence — treating as a normal quit"
-      save_state stopped
-    fi ;;  # else: keep state and re-check next tick (coredump may still be writing)
-  *) ;;    # stopped / never seen / gave-up: leave it alone
+  # Nothing running. Only act if it was healthy moments ago and left crash evidence.
+  case $last_status in
+    healthy | degraded | relaunched)
+      age=$((now - last_healthy))
+      if (( age > EVIDENCE_WINDOW )); then
+        log "T3 Code is gone with no crash evidence; treating it as a normal quit"
+        save_state stopped
+      elif ev=$(crash_evidence "$((last_healthy - 5))"); then
+        relaunch "$ev"
+      fi ;; # else: re-check next tick (a core dump can take a few seconds to land)
+  esac
+}
+
+# ---- main ------------------------------------------------------------------
+mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
+load_state
+case "${1:-check}" in
+  check)
+    exec 9>"$STATE_DIR/lock"
+    flock -n 9 || { log "another check is already running"; exit 0; }
+    [[ -f $PAUSE_FLAG ]] && exit 0
+    check ;;
+  status)
+    if m=$(main_pid); then
+      mdir=$(dirname "$(argv0 "$m")")
+      echo "main:    $m ($(unit_of "$m"))"
+      echo "backend: $(backend_pid "$mdir" || echo 'not running')"
+      echo "mount:   $mdir ($(mount_ok "$mdir" && echo ok || echo GONE))"
+    else
+      echo "main:    not running"
+    fi
+    echo "paused:  $([[ -f $PAUSE_FLAG ]] && echo yes || echo no)"
+    echo "state:   $last_status (last healthy: $( ((last_healthy)) && date -d "@$last_healthy" '+%F %T' || echo never))"
+    [[ -n ${relaunches// } ]] && echo "relaunches: $(for t in $relaunches; do date -d "@$t" '+%F %T'; done | paste -sd,)"
+    ;;
+  pause) touch "$PAUSE_FLAG"; log "paused: T3 Code will not be relaunched until 't3-watchdog resume'" ;;
+  resume) rm -f "$PAUSE_FLAG"; log "resumed" ;;
+  help | -h | --help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "usage: t3-watchdog [check|status|pause|resume|help]" >&2; exit 2 ;;
 esac
 exit 0
